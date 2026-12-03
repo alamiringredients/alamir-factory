@@ -204,450 +204,89 @@ function scopedOperations(input, tickets, catalog, u) {
 	};
 }
 //#endregion
-//#region lib/cairo-time.ts
-function cairoLocalISO(value) {
-	if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) throw Error("توقيت القاهرة غير صحيح");
-	const desired = Date.parse(value + ":00Z");
-	if (!Number.isFinite(desired)) throw Error("توقيت القاهرة غير صحيح");
-	let at = desired;
-	const fmt = new Intl.DateTimeFormat("sv-SE", {
-		timeZone: "Africa/Cairo",
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-		hourCycle: "h23"
-	});
-	for (let n = 0; n < 3; n++) {
-		const shown = fmt.format(new Date(at)).replace(" ", "T");
-		const delta = desired - Date.parse(shown + ":00Z");
-		at += delta;
-		if (!delta) break;
-	}
-	if (fmt.format(new Date(at)).replace(" ", "T") !== value) throw Error("التوقيت غير موجود بسبب تغيير الساعة");
-	return new Date(at).toISOString();
-}
-//#endregion
-//#region lib/auto-shifts.ts
-var dateFormat = new Intl.DateTimeFormat("en-CA", {
-	timeZone: "Africa/Cairo",
-	year: "numeric",
-	month: "2-digit",
-	day: "2-digit"
-});
-var timeFormat = new Intl.DateTimeFormat("en-GB", {
-	timeZone: "Africa/Cairo",
-	hour: "2-digit",
-	hourCycle: "h23"
-});
-var nextDay = (day, delta) => new Date(Date.parse(day + "T12:00:00Z") + delta * 864e5).toISOString().slice(0, 10);
-function boundary(day, time) {
-	try {
-		return cairoLocalISO(day + "T" + time);
-	} catch (error) {
-		if (time !== "00:00") throw error;
-		for (let minute = 1; minute <= 120; minute++) {
-			const clock = String(Math.floor(minute / 60)).padStart(2, "0") + ":" + String(minute % 60).padStart(2, "0");
-			try {
-				return cairoLocalISO(day + "T" + clock);
-			} catch {}
-		}
-		throw error;
-	}
-}
-function operatingShift(at = (/* @__PURE__ */ new Date()).toISOString()) {
-	const date = new Date(at);
-	if (!Number.isFinite(date.valueOf())) throw Error("وقت الحركة غير صالح");
-	const calendarDay = dateFormat.format(date), hour = Number(timeFormat.format(date)), slot = hour < 8 ? 3 : hour < 16 ? 1 : 2, day = hour < 8 ? nextDay(calendarDay, -1) : calendarDay;
-	const startDay = slot === 3 ? nextDay(day, 1) : day, endDay = slot === 2 || slot === 3 ? nextDay(day, 1) : day;
-	const start = slot === 1 ? "08:00" : slot === 2 ? "16:00" : "00:00", end = slot === 1 ? "16:00" : slot === 2 ? "00:00" : "08:00";
-	return {
-		id: "AUTO-" + day + "-" + slot,
-		slot,
-		name: slot === 1 ? "صباحي — 08:00 إلى 16:00" : slot === 2 ? "مسائي — 16:00 إلى 00:00" : "ليلي — 00:00 إلى 08:00",
-		day,
-		calendarDay,
-		startAt: boundary(startDay, start),
-		endAt: boundary(endDay, end),
-		automatic: true,
-		timeZone: "Africa/Cairo"
-	};
-}
-function shiftMetadata(at = (/* @__PURE__ */ new Date()).toISOString()) {
-	const s = operatingShift(at);
-	return {
-		shiftId: s.id,
-		shiftName: s.name,
-		shiftSlot: s.slot,
-		day: s.day,
-		calendarDay: s.calendarDay,
-		shiftStart: s.startAt,
-		shiftEnd: s.endAt,
-		automaticShift: true,
-		timeZone: s.timeZone
-	};
-}
-function mergeOrderShifts(state, o, at = (/* @__PURE__ */ new Date()).toISOString()) {
-	o.data.shifts ||= [];
-	for (const s of state.operationShifts || []) if (s.orderId === o.id && !o.data.shifts.some((x) => x.id === s.id)) o.data.shifts.push({ ...s });
-	for (const s of o.data.shifts) if (s.automatic && !s.closedAt && s.endAt <= at) {
-		s.closedAt = s.endAt;
-		s.closedBy = "SYSTEM";
-		s.autoEnded = true;
-	}
-	return o;
-}
-function ensureAutoShift(inv, o, u, now, saveTo = "inventory") {
-	const clock = operatingShift(now);
-	if (clock.day < o.data.from || clock.day > o.data.to) throw Error("توقيت الحركة خارج فترة أمر التشغيل: يوم التشغيل الحالي " + clock.day + "، وفترة الأمر من " + o.data.from + " إلى " + o.data.to + "؛ راجع مسؤول التشغيل لتصحيح فترة الأمر قبل الاستلام أو الإنتاج");
-	mergeOrderShifts(inv.state, o, now);
-	let s = o.data.shifts.find((s) => s.id === clock.id);
-	if (s?.closedAt) throw Error("الشيفت الحالي مغلق؛ راجع مسؤول التشغيل");
-	if (!s) {
-		s = {
-			...clock,
-			orderId: o.id,
-			openedAt: now,
-			openedBy: u.email,
-			closedAt: null,
-			notes: ""
-		};
-		o.data.shifts.push(s);
-	}
-	if (saveTo === "inventory") {
-		inv.state.operationShifts ||= [];
-		if (!inv.state.operationShifts.some((r) => r.orderId === o.id && r.id === s.id)) inv.state.operationShifts.push({ ...s });
-	}
-	o.data.executionStart ||= now;
-	return s;
-}
-function tagNewMovements(state, now) {
-	const tag = shiftMetadata(now);
-	const visit = (value) => {
-		if (!value || typeof value !== "object") return;
-		if (!Array.isArray(value) && value.at === now && value.by && !value.automaticShift) Object.assign(value, tag);
-		for (const v of Object.values(value)) if (v && typeof v === "object") visit(v);
-	};
-	visit(state);
-}
-//#endregion
-//#region lib/bulk-receipt-policy.ts
-function bulkReceiptPolicy(state, order, confirmation) {
-	const c = confirmation, bulk = order.data.type === "Bulk" && c.kind === "main", lotId = "P-" + order.id + "-" + c.id;
-	const received = (state.warehouseReceipts || []).some((r) => r.lotId === lotId);
-	const moved = (state.issues || []).some((r) => r.lotId === lotId) || (state.transfers || []).some((r) => r.sourceLotId === lotId && !r.cancelledAt);
-	const directBulk = bulk && c.directBulk === true && !received && moved;
-	const restored = bulk && c.directBulk === true && !received && !moved;
-	return {
-		directBulk,
-		requiresWarehouseReceipt: !directBulk && (c.requiresWarehouseReceipt === true || restored),
-		warehouse: directBulk ? "PROD" : restored ? "SEMI" : c.warehouse || order.data.warehouse || (order.data.type === "Filling" ? "FG" : "SEMI")
-	};
-}
-//#endregion
-//#region lib/fruit-receiving.ts
-function fruitReceiptLocation(state, id) {
-	const lotId = "T-" + id;
-	if (state.fruitLocations?.[lotId]) return state.fruitLocations[lotId];
-	const receipt = (state.warehouseReceipts || []).find((r) => r.lotId === lotId);
-	if (receipt) return receipt.warehouse;
-	const previous = (state.issues || []).find((i) => i.lotId === lotId) || (state.preparations || []).find((p) => p.lotId === lotId);
-	if (previous) return previous.warehouse || "RAW";
-	const transfer = (state.transfers || []).find((t) => t.sourceLotId === lotId);
-	if (transfer) return transfer.fromWarehouse;
-	if ((state.reservations || []).some((r) => r.lotId === lotId) || (state.adjustments || []).some((a) => a.lotId === lotId)) return "RAW";
-	return "PROD";
-}
-//#endregion
-//#region lib/equipment.ts
-var technicalStates = {
-	ready: "جاهزة",
-	running: "تعمل",
-	down: "متوقفة",
-	maintenance: "تحت الصيانة"
-};
-var equipmentDecisions = {
-	A: "معتمدة للتشغيل",
-	H: "بانتظار فحص الجودة",
-	R: "موقوفة بواسطة الجودة",
-	none: "لم يسجل فحص للمعدة"
-};
-function equipmentRows(inv, orders = inv.orders || []) {
-	const c = inv.state.control || {}, machines = c.machines || [], checks = c.equipmentChecks || [], reviews = c.equipmentReviews || [];
-	return machines.map((m) => {
-		const lineId = m.kind === "line" ? m.id : m.lineId, line = machines.find((x) => x.id === lineId), incidents = (c.incidents || []).filter((x) => x.machineId === m.id), active = incidents.filter((x) => !x.closedAt), check = [...checks].reverse().find((x) => x.machineId === m.id), review = [...reviews].reverse().find((x) => x.machineId === m.id), cip = [...c.cip || []].reverse().find((x) => x.lineId === lineId), running = orders.filter((o) => o.status === "open" && o.data.lineId === lineId && o.data.shifts?.some((s) => !s.closedAt));
-		return {
-			...m,
-			lineId,
-			lineName: line?.name || "",
-			technical: m.status || "ready",
-			quality: m.qualityHold ? m.qualityStatus || "H" : review?.decision || "none",
-			hold: Boolean(m.qualityHold),
-			active,
-			check,
-			review,
-			cip,
-			running,
-			lastRepair: [...incidents].reverse().find((x) => x.closedAt)
-		};
-	});
-}
-function lineBlockers(inv, lineId) {
-	const rows = equipmentRows(inv), line = rows.find((m) => m.id === lineId && m.kind === "line");
-	if (!line) return ["حدد خط الإنتاج"];
-	const messages = [];
-	for (const m of rows.filter((m) => m.id === lineId || m.lineId === lineId)) {
-		if (!["ready", "running"].includes(m.technical) || m.active.length) messages.push(m.name + " · " + (technicalStates[m.technical] || "متوقفة"));
-		if (m.hold) messages.push(m.name + " · " + equipmentDecisions[m.quality]);
-	}
-	if (line.cip && line.cip.decision !== "A") messages.push(line.name + " · " + (line.cip.decision === "R" ? "CIP مرفوض" : "CIP بانتظار الجودة"));
-	return [...new Set(messages)];
-}
-//#endregion
-//#region lib/operations-state.ts
-function controls(d) {
-	d.control ||= {};
+//#region lib/cycle-state.ts
+var round$3 = (v) => Math.round(v * 1e3) / 1e3;
+function normalizeCycle(d) {
 	for (const key of [
-		"releases",
-		"requests",
-		"machines",
-		"incidents",
-		"cip",
-		"costCentres",
-		"trace",
-		"closedDays",
-		"audit",
-		"userScopes",
-		"equipmentChecks",
-		"equipmentReviews"
-	]) d.control[key] ||= [];
-	return d.control;
+		"warehouseReceipts",
+		"consumptions",
+		"packs",
+		"customers",
+		"deliveries",
+		"containerReturns",
+		"settlements",
+		"returnRequests",
+		"supplyRequests",
+		"incomingInspections"
+	]) d[key] ||= [];
+	return d;
 }
-var isReleased = (inv, o) => o.data.cycleVersion < 4 || !o.data.cycleVersion || controls(inv.state).releases.some((r) => r.orderId === o.id && r.decision === "A");
-function assertReleased(inv, o) {
-	if (!isReleased(inv, o)) throw Error("اعتمد إطلاق الأمر من شاشة الاعتمادات قبل التشغيل");
-}
-var dateInCairo = (v) => new Intl.DateTimeFormat("en-CA", {
-	timeZone: "Africa/Cairo",
-	year: "numeric",
-	month: "2-digit",
-	day: "2-digit"
-}).format(new Date(v));
-var closedDay = (inv, day) => controls(inv.state).closedDays.some((d) => d.day === day && !d.reopenedAt);
-function assertDayOpen(inv, day) {
-	if (closedDay(inv, day)) throw Error("يوم التشغيل مغلق؛ اطلب إعادة فتحه من مدير المصنع");
-}
-function expired(l, day) {
-	return Boolean(l.expiryDate && l.expiryDate < day);
-}
-function assertUsable(l, day) {
-	if (expired(l, day)) throw Error("انتهت صلاحية الباتش ولا يسمح بصرفه أو تحويله");
-}
-function assertLineReady(inv, o) {
-	if (o.data.cycleVersion < 4 && !o.data.lineId) return;
-	const reasons = lineBlockers(inv, o.data.lineId);
-	if (reasons.length) throw Error("خط الإنتاج غير جاهز: " + reasons.join(" / "));
-}
-function canControl(role, kind) {
-	if (role === "admin") return true;
-	return ({
-		plan: ["planner", "production"],
-		approve: ["plant_manager"],
-		adjust: [
-			"warehouse",
-			"store_main",
-			"store_production",
-			"store_finished",
-			"production"
-		],
-		maintain: ["maintenance", "plant_manager"],
-		equipment: [
-			"production",
-			"maintenance",
-			"plant_manager"
-		],
-		reportEquipment: [
-			"production",
-			"quality",
-			"maintenance",
-			"plant_manager"
-		],
-		cip: ["production", "maintenance"],
-		quality: ["quality"],
-		trace: ["production"],
-		day: ["plant_manager"]
-	}[kind] || []).includes(role);
-}
-function assertScope(inv, u, scope) {
-	if (actualRole(u) === "admin") return;
-	const r = controls(inv.state).userScopes.find((r) => r.email === u.email.toLowerCase());
-	if (!r) return;
-	if (scope.lineId && r.lines?.length && !r.lines.includes(scope.lineId) || scope.warehouse && r.warehouses?.length && !r.warehouses.includes(scope.warehouse)) throw Error("الخط أو المخزن خارج نطاق المستخدم");
-}
-//#endregion
-//#region lib/quality-approval.ts
-function validateQualityApproval(b) {
-	const terminal = ["A", "R"].includes(b.decision);
-	const name = String(b.inspectorName || "").trim();
-	const report = String(b.inspectionReport || "").trim();
-	if (name.length > 160 || report.length > 4e3) throw Error("نص نتيجة الفحص أو اسم القائم بالفحص طويل");
-	if (terminal) {
-		if (!name) throw Error("أدخل اسم القائم بالفحص");
-		if (!report) throw Error("أدخل نتيجة الفحص الكاملة");
-		if (!["PASS", "FAIL"].includes(b.conformity)) throw Error("حدد نتيجة المطابقة قبل اعتماد الجودة");
-		if (b.confirmQuality !== true) throw Error("أكد اكتمال نتائج الفحص وقرار الجودة");
+function wipRows(inv, orderId) {
+	const d = normalizeCycle(inv.state), waste = /* @__PURE__ */ new Map();
+	for (const o of inv.orders || []) for (const w of o.data.waste || []) {
+		const key = o.id + "|" + w.code;
+		waste.set(key, (waste.get(key) || 0) + w.quantity);
 	}
-	return {
-		qualitySchemaVersion: 5,
-		inspectorName: name,
-		inspectionReport: report,
-		qualityConfirmed: terminal && b.confirmQuality === true
-	};
+	return d.issues.filter((i) => i.acceptedAt && (!orderId || i.orderId === orderId)).map((i) => {
+		const returned = d.returns.filter((r) => r.issueId === i.id).reduce((s, r) => s + r.quantity, 0);
+		const used = d.consumptions.filter((c) => c.issueId === i.id && !c.reversedAt).reduce((s, c) => s + c.quantity, 0);
+		const packed = d.packs.filter((p) => p.issueId === i.id && !p.reversedAt).reduce((s, p) => s + p.quantity, 0);
+		const key = i.orderId + "|" + i.code, loss = Math.min(Math.max(0, i.quantity - returned - used - packed), waste.get(key) || 0);
+		waste.set(key, (waste.get(key) || 0) - loss);
+		const pendingReturn = d.returnRequests.filter((r) => r.issueId === i.id && !r.acceptedAt && !r.cancelledAt).reduce((s, r) => s + r.quantity, 0);
+		const remaining = round$3(i.quantity - returned - used - packed - loss);
+		return {
+			...i,
+			category: i.category || inv.materials?.find((m) => m.code === i.code)?.category,
+			returned,
+			used: round$3(used + packed),
+			waste: round$3(loss),
+			remaining,
+			pendingReturn,
+			free: round$3(remaining - pendingReturn)
+		};
+	});
 }
-function receivingReady(data) {
-	const q = data.receivingQuality;
-	return Boolean(q && q.decision === "A" && q.allowProceed === true && q.reviewerName && q.confirmed === true);
+function custodyRows(inv) {
+	const d = normalizeCycle(inv.state);
+	return d.deliveries.flatMap((doc) => doc.packages.filter((p) => p.returnable).map((p) => {
+		const returned = d.containerReturns.filter((r) => r.deliveryId === doc.id && r.packId === p.packId).reduce((s, r) => s + r.quantity, 0);
+		const settled = d.settlements.filter((r) => r.deliveryId === doc.id && r.packId === p.packId).reduce((s, r) => s + r.quantity, 0);
+		return {
+			deliveryId: doc.id,
+			number: doc.number,
+			customerId: doc.customerId,
+			customer: doc.customer,
+			packId: p.packId,
+			code: p.code,
+			name: p.name,
+			unit: p.unit,
+			outgoing: p.quantity,
+			returned,
+			settled,
+			remaining: round$3(p.quantity - returned - settled),
+			due: doc.due,
+			at: doc.at
+		};
+	}));
 }
-//#endregion
-//#region lib/material-inspection.ts
-var inspectionFields = [
-	["appearance", "المظهر"],
-	["containerIntegrity", "سلامة العبوة"],
-	["length", "الطول"],
-	["width", "العرض"],
-	["height", "الارتفاع"],
-	["thickness", "السمك"],
-	["diameter", "القطر"],
-	["leakage", "الثقوب / التسريب"],
-	["unitWeight", "وزن الوحدة"],
-	["physicalAnalyst", "محلل الفحص الطبيعي"],
-	["concentration", "التركيز"],
-	["ph", "pH"],
-	["purity", "النقاوة"],
-	["solubility", "الذوبان"],
-	["impurities", "الشوائب"],
-	["specificGravity", "الكثافة النوعية"],
-	["chemicalAnalyst", "محلل الفحص الكيميائي"],
-	["mouldYeast", "الفطر والخمائر"],
-	["coliform", "Coliform"],
-	["tpc", "TPC"],
-	["microAnalyst", "محلل الفحص الميكروبي"],
-	["coa", "COA"],
-	["coc", "COC"],
-	["workability", "قابلية التشغيل"],
-	["reviewedBy", "المراجع"]
-];
-var incomingDataFields = [
-	["supplier", "المورد"],
-	["carNumber", "رقم السيارة"],
-	["lotNo", "رقم اللوت"],
-	["productionDate", "تاريخ الإنتاج"],
-	["expiryDate", "تاريخ الصلاحية"]
-];
-var materialSpecifications = {
-	drums: {
-		name: "براميل",
-		height: "950 ± 5 mm",
-		thickness: "0.8 mm",
-		diameter: "527 mm Lower / 570 mm Upper",
-		unitWeight: "12 ± 1 Kg with cover and closing ring",
-		workability: "Accepted"
-	},
-	poly: {
-		name: "أكياس بولي إيثيلين",
-		length: "200 cm",
-		width: "97 cm",
-		thickness: "50 µm",
-		unitWeight: "215.3 g",
-		leakage: "ND",
-		workability: "Accepted"
-	},
-	aseptic: {
-		name: "أكياس أسيبتك",
-		length: "156.5 cm ±5 mm",
-		width: "89 cm ±5 mm",
-		thickness: "340 µm ±7%",
-		unitWeight: "100 g ±7%",
-		leakage: "ND",
-		workability: "Accepted"
-	},
-	pallets: {
-		name: "بالتات",
-		length: "110 cm",
-		width: "110 cm",
-		height: "14 cm",
-		thickness: "not less than 1.8 mm/ board",
-		leakage: "ND",
-		workability: "Accepted"
-	},
-	stretch: {
-		name: "استرتش",
-		leakage: "ND",
-		workability: "Accepted"
-	},
-	caustic: {
-		name: "صودا كاوية سائلة",
-		concentration: "48-50 %",
-		ph: "14 (as supplied)",
-		solubility: "Miscible with water",
-		specificGravity: "1.48 - 1.52"
-	},
-	citric: {
-		name: "حمض الستريك اللامائي",
-		concentration: "0.995",
-		ph: "2 + 0.5",
-		solubility: "Readily soluble in water",
-		tpc: "Not detected",
-		mouldYeast: "Not detected",
-		coliform: "Not detected"
-	},
-	nitric: {
-		name: "حمض النيتريك",
-		ph: "<1",
-		solubility: "Miscible",
-		specificGravity: "1.48 - 1.52"
-	},
-	ascorbic: {
-		name: "حمض الأسكوربيك",
-		concentration: "95-100 %",
-		ph: "2.1-2.6",
-		tpc: "1000 Cfu/g Max",
-		mouldYeast: "100 Cfu/g Max",
-		coliform: "Not detected"
+function cycleLots(state, lots) {
+	const d = normalizeCycle(state);
+	for (const l of lots) {
+		const receipt = d.warehouseReceipts.find((r) => r.lotId === l.id);
+		l.expectedQuantity = l.quantity;
+		l.warehousePending = Boolean(l.requiresWarehouseReceipt && !receipt);
+		if (l.warehousePending) l.quantity = 0;
+		if (receipt) {
+			l.receiptNumber = receipt.number;
+			l.at = receipt.at;
+			l.by = receipt.by;
+			l.warehouse = receipt.warehouse;
+		}
+		const inspection = d.incomingInspections.find((q) => q.lotId === l.id);
+		if (l.requiresQuality) l.quality = inspection?.decision || "H";
+		l.delivered = round$3(d.deliveries.filter((x) => x.lotId === l.id).reduce((s, x) => s + x.quantity, 0));
 	}
-};
-function materialProfile(m) {
-	if (m?.qcProfile) return m.qcProfile;
-	return {
-		"200000": "drums",
-		"200010": "drums",
-		"200003": "pallets",
-		"200005": "poly",
-		"300010": "ascorbic"
-	}[m?.code] || "";
-}
-function requiredInspectionFields(profile) {
-	const spec = materialSpecifications[profile] || {};
-	return inspectionFields.filter(([key]) => key in spec);
-}
-function validateMaterialInspection(b) {
-	const results = {};
-	for (const [key] of inspectionFields) {
-		const value = b["test_" + key];
-		if (value != null && String(value).length > 160) throw Error("نتيجة الفحص طويلة");
-		results[key] = String(value || "").trim();
-	}
-	if (b.decision === "A") {
-		for (const [key, label] of requiredInspectionFields(b.qcProfile)) if (!results[key]) throw Error("استكمل نتيجة الفحص: " + label);
-	}
-	return {
-		...validateQualityApproval(b),
-		results,
-		specification: materialSpecifications[b.qcProfile] || null,
-		profile: b.qcProfile || "",
-		notes: String(b.notes || "").slice(0, 160)
-	};
 }
 var production_master_default = {
 	source: "Eng. Islam Master Data_update1.xlsx",
@@ -12614,6 +12253,582 @@ function bomPlan(code, target, materials, dataset = masterData) {
 	};
 }
 //#endregion
+//#region lib/packing-plan.ts
+function packingPlan(code, target, materials, policy = "partial", dataset = masterData) {
+	const plan = bomPlan(code, target, materials, dataset);
+	if (!plan) return null;
+	const recipe = dataset.boms.find((b) => b.code === code);
+	const drum = plan.inputs.find((r) => ["200000", "200010"].includes(r.code));
+	const legacyCount = dataset.revision === masterData.revision && drum ? recipe.lines.filter((l) => l.code === drum.code && l.quantity > 0).reduce((n, l) => n + l.quantity, 0) : 0;
+	const nominal = recipe.nominalWeight || (legacyCount ? recipe.base / legacyCount : 0);
+	if (!nominal) return plan;
+	if (!["full", "partial"].includes(policy)) throw Error("اختر سياسة العبوات");
+	const count = Math.ceil(target / nominal - 1e-9), whole = Math.floor(target / nominal + 1e-9), partial = Math.round((target - whole * nominal) * 1e3) / 1e3;
+	if (policy === "full" && partial > 0) throw Error("العبوات الكاملة تتطلب كمية من مضاعفات الوزن الاسمي");
+	const rounded = bomPlan(code, count * nominal, materials, dataset);
+	for (const r of plan.inputs) {
+		r.theoreticalQuantity = r.quantity;
+		if (materials.find((m) => m.code === r.code)?.category === "packaging") {
+			const n = rounded.inputs.find((x) => x.code === r.code).quantity;
+			r.quantity = r.unit === "PC" ? Math.ceil(n - 1e-9) : Math.round(n * 1e3) / 1e3;
+			r.bomQuantity = r.quantity;
+		}
+	}
+	return {
+		...plan,
+		packing: {
+			policy,
+			nominalWeight: nominal,
+			count,
+			whole,
+			partial
+		}
+	};
+}
+//#endregion
+//#region lib/auto-filling-plan.ts
+function automaticFillingCandidates(materials, bulkCode) {
+	return materials.filter((m) => m.category === "finished" && !masterData.conflicts.some((x) => x.code === m.code) && !masterData.retired.some((x) => x.code === m.code)).filter((m) => {
+		const recipe = masterData.boms.find((r) => r.code === m.code);
+		if (!recipe || recipe.unit !== m.unit) return false;
+		const semi = recipe.lines.filter((l) => l.quantity > 0 && !l.coproduct && materials.find((m) => m.code === l.code)?.category === "semi");
+		return semi.length > 0 && semi.every((l) => l.code === bulkCode) && semi.some((l) => l.code === bulkCode);
+	});
+}
+function automaticFillingPlan(materials, bulkCode, sourceQuantity, finishedCode, policy = "partial") {
+	const finished = automaticFillingCandidates(materials, bulkCode).find((m) => m.code === finishedCode), source = materials.find((m) => m.code === bulkCode), recipe = masterData.boms.find((r) => r.code === finishedCode);
+	if (!finished || !source || !recipe) throw Error("اختر منتجًا معبأ له مخطط صرف مرتبط بكود البلك");
+	if (!["partial", "full"].includes(policy) || !Number.isFinite(sourceQuantity) || sourceQuantity <= 0) throw Error("راجع كمية وسياسة التعبئة التلقائية");
+	const amount = recipe.lines.filter((l) => l.code === bulkCode && l.quantity > 0 && !l.coproduct).reduce((n, l) => {
+		if (l.unit === source.unit) return n + l.quantity;
+		if (l.unit === "G" && source.unit === "KG") return n + l.quantity / 1e3;
+		throw Error("وحدة البلك لا تطابق مخطط التعبئة");
+	}, 0);
+	const rawTarget = sourceQuantity * recipe.base / amount;
+	let target = finished.unit === "PC" ? Math.floor(rawTarget + 1e-8) : Math.floor(rawTarget * 1e3 + 1e-7) / 1e3;
+	if (policy === "full") {
+		const partial = packingPlan(finishedCode, target, materials, "partial");
+		if (partial?.packing) {
+			target = Math.floor(target / partial.packing.nominalWeight + 1e-9) * partial.packing.nominalWeight;
+			target = Math.round(target * 1e3) / 1e3;
+			if (target <= 0) throw Error("كمية البلك لا تكفي لعبوة كاملة؛ اختر السماح بعبوة جزئية");
+		}
+	}
+	const plan = packingPlan(finishedCode, target, materials, policy);
+	if (!plan || plan.inputs.some((r) => r.quantity <= 0)) throw Error("مخطط صرف التعبئة غير متاح");
+	if (plan.inputs.some((r) => masterData.conflicts.some((m) => m.code === r.code) || masterData.retired.some((m) => m.code === r.code) || materials.find((m) => m.code === r.code)?.phantom)) throw Error("مخطط التعبئة يحتوي صنفًا معلقًا أو افتراضيًا؛ راجع البيانات الأساسية");
+	return {
+		finished,
+		target,
+		plan,
+		bulkRequired: plan.inputs.find((r) => r.code === bulkCode).quantity
+	};
+}
+//#endregion
+//#region lib/filling-routing.ts
+function fillingTargetCandidates(inv, parent, code, source, excludeId, excludeKey) {
+	return (inv?.orders || []).filter((o) => {
+		const d = o.data;
+		if (o.id === excludeId || o.status !== "open" || d.type !== "Filling" || d.cancelledAt || !code || d.code !== code || d.lineId !== parent.data.lineId) return false;
+		if (!d.sourceColor || !d.sourceGrade || (d.requirementChanges || []).length) return false;
+		if (source && (d.sourceColor !== source.color || d.sourceGrade !== source.grade)) return false;
+		if ((inv.state.automaticFillingJobs || []).some((j) => j.key !== excludeKey && j.key === d.automaticFilling?.key && ![
+			"completed",
+			"cancelled",
+			"rejected",
+			"manual"
+		].includes(j.status))) return false;
+		return true;
+	});
+}
+function additionalFillingPlan(inv, parent, target, source, job) {
+	if (!fillingTargetCandidates(inv, parent, job.finishedCode, source, void 0, job.key).some((o) => o.id === target.id)) throw Error("أمر التعبئة غير متوافق في المنتج أو الخط أو اللون أو الجودة، أو له صرف معلق");
+	if ((target.data.packingPolicy || "partial") !== job.packingPolicy) throw Error("سياسة العبوات لا تطابق أمر التعبئة المختار");
+	const before = packingPlan(target.data.code, target.data.target, inv.materials, target.data.packingPolicy || "partial");
+	const signature = (rows) => JSON.stringify(rows.map((r) => [
+		r.code,
+		r.unit,
+		Math.round(r.quantity * 1e3)
+	]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+	const recipeSignature = signature(packingPlan(target.data.code, 1, inv.materials, "partial").inputs);
+	if (!before || target.data.fillingRecipeSignature && target.data.fillingRecipeSignature !== recipeSignature || (target.data.fillingRequirementSignature || signature(before.inputs)) !== signature(target.data.requirements || []) || (target.data.requirements || []).some((r) => r.source !== "BOM")) throw Error("مخطط الأمر القائم تغير؛ راجع المخطط أو اختر أمر تعبئة جديد");
+	if (inv.state.preparations.some((p) => p.orderId === target.id && p.quantity > p.received + p.cancelled) || inv.state.reservations.some((r) => r.orderId === target.id && r.remaining > 0)) throw Error("استكمل التجهيزات والحجوزات على الأمر القائم قبل إضافة باتش");
+	if (inv.state.issues.some((i) => i.orderId === target.id && !i.acceptedAt)) throw Error("استكمل استلام المواد على الأمر القائم");
+	if (inv.state.returnRequests.some((r) => r.orderId === target.id && !r.acceptedAt && !r.cancelledAt)) throw Error("استكمل المرتجعات المعلقة على الأمر القائم");
+	const addition = automaticFillingPlan(inv.materials, job.bulkCode, job.sourceQuantity, job.finishedCode, job.packingPolicy);
+	const total = Math.round((target.data.target + addition.target) * 1e3) / 1e3, plan = packingPlan(job.finishedCode, total, inv.materials, job.packingPolicy);
+	if (!plan) throw Error("مخطط التعبئة غير متاح");
+	const produced = (target.data.confirmations || []).filter((c) => c.kind === "main").reduce((n, c) => n + c.quantity, 0);
+	if (produced > target.data.target) throw Error("راجع تجاوز الإنتاج لمستهدف الأمر قبل إضافة باتش");
+	const remainingPlan = packingPlan(job.finishedCode, total - produced, inv.materials, job.packingPolicy);
+	const wip = wipRows(inv, target.id);
+	for (const r of plan.inputs) if (inv.materials.find((m) => m.code === r.code)?.category === "packaging") {
+		const used = wip.filter((i) => i.code === r.code).reduce((n, i) => n + i.used + i.waste, 0);
+		r.quantity = Math.max(r.quantity, Math.round((used + (remainingPlan?.inputs.find((x) => x.code === r.code)?.quantity || 0)) * 1e3) / 1e3);
+		r.bomQuantity = r.quantity;
+	}
+	return {
+		target: total,
+		plan,
+		inputs: plan.inputs.map((r) => {
+			const semi = inv.materials.find((m) => m.code === r.code)?.category === "semi";
+			const supplied = inv.state.issues.filter((i) => i.orderId === target.id && i.code === r.code && i.unit === r.unit).reduce((n, i) => n + i.quantity - inv.state.returns.filter((v) => v.issueId === i.id).reduce((a, v) => a + v.quantity, 0), 0);
+			return {
+				...r,
+				quantity: semi ? addition.plan.inputs.find((x) => x.code === r.code).quantity : Math.max(0, Math.round((r.quantity - supplied) * 1e3) / 1e3)
+			};
+		}).filter((r) => r.quantity > 0),
+		addition,
+		requirementSignature: signature(plan.inputs),
+		recipeSignature
+	};
+}
+//#endregion
+//#region lib/cairo-time.ts
+function cairoLocalISO(value) {
+	if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) throw Error("توقيت القاهرة غير صحيح");
+	const desired = Date.parse(value + ":00Z");
+	if (!Number.isFinite(desired)) throw Error("توقيت القاهرة غير صحيح");
+	let at = desired;
+	const fmt = new Intl.DateTimeFormat("sv-SE", {
+		timeZone: "Africa/Cairo",
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		hourCycle: "h23"
+	});
+	for (let n = 0; n < 3; n++) {
+		const shown = fmt.format(new Date(at)).replace(" ", "T");
+		const delta = desired - Date.parse(shown + ":00Z");
+		at += delta;
+		if (!delta) break;
+	}
+	if (fmt.format(new Date(at)).replace(" ", "T") !== value) throw Error("التوقيت غير موجود بسبب تغيير الساعة");
+	return new Date(at).toISOString();
+}
+//#endregion
+//#region lib/auto-shifts.ts
+var dateFormat = new Intl.DateTimeFormat("en-CA", {
+	timeZone: "Africa/Cairo",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit"
+});
+var timeFormat = new Intl.DateTimeFormat("en-GB", {
+	timeZone: "Africa/Cairo",
+	hour: "2-digit",
+	hourCycle: "h23"
+});
+var nextDay = (day, delta) => new Date(Date.parse(day + "T12:00:00Z") + delta * 864e5).toISOString().slice(0, 10);
+function boundary(day, time) {
+	try {
+		return cairoLocalISO(day + "T" + time);
+	} catch (error) {
+		if (time !== "00:00") throw error;
+		for (let minute = 1; minute <= 120; minute++) {
+			const clock = String(Math.floor(minute / 60)).padStart(2, "0") + ":" + String(minute % 60).padStart(2, "0");
+			try {
+				return cairoLocalISO(day + "T" + clock);
+			} catch {}
+		}
+		throw error;
+	}
+}
+function operatingShift(at = (/* @__PURE__ */ new Date()).toISOString()) {
+	const date = new Date(at);
+	if (!Number.isFinite(date.valueOf())) throw Error("وقت الحركة غير صالح");
+	const calendarDay = dateFormat.format(date), hour = Number(timeFormat.format(date)), slot = hour < 8 ? 3 : hour < 16 ? 1 : 2, day = hour < 8 ? nextDay(calendarDay, -1) : calendarDay;
+	const startDay = slot === 3 ? nextDay(day, 1) : day, endDay = slot === 2 || slot === 3 ? nextDay(day, 1) : day;
+	const start = slot === 1 ? "08:00" : slot === 2 ? "16:00" : "00:00", end = slot === 1 ? "16:00" : slot === 2 ? "00:00" : "08:00";
+	return {
+		id: "AUTO-" + day + "-" + slot,
+		slot,
+		name: slot === 1 ? "صباحي — 08:00 إلى 16:00" : slot === 2 ? "مسائي — 16:00 إلى 00:00" : "ليلي — 00:00 إلى 08:00",
+		day,
+		calendarDay,
+		startAt: boundary(startDay, start),
+		endAt: boundary(endDay, end),
+		automatic: true,
+		timeZone: "Africa/Cairo"
+	};
+}
+function shiftMetadata(at = (/* @__PURE__ */ new Date()).toISOString()) {
+	const s = operatingShift(at);
+	return {
+		shiftId: s.id,
+		shiftName: s.name,
+		shiftSlot: s.slot,
+		day: s.day,
+		calendarDay: s.calendarDay,
+		shiftStart: s.startAt,
+		shiftEnd: s.endAt,
+		automaticShift: true,
+		timeZone: s.timeZone
+	};
+}
+function mergeOrderShifts(state, o, at = (/* @__PURE__ */ new Date()).toISOString()) {
+	o.data.shifts ||= [];
+	for (const s of state.operationShifts || []) if (s.orderId === o.id && !o.data.shifts.some((x) => x.id === s.id)) o.data.shifts.push({ ...s });
+	for (const s of o.data.shifts) if (s.automatic && !s.closedAt && s.endAt <= at) {
+		s.closedAt = s.endAt;
+		s.closedBy = "SYSTEM";
+		s.autoEnded = true;
+	}
+	return o;
+}
+function ensureAutoShift(inv, o, u, now, saveTo = "inventory") {
+	const clock = operatingShift(now);
+	if (clock.day < o.data.from || clock.day > o.data.to) throw Error("توقيت الحركة خارج فترة أمر التشغيل: يوم التشغيل الحالي " + clock.day + "، وفترة الأمر من " + o.data.from + " إلى " + o.data.to + "؛ راجع مسؤول التشغيل لتصحيح فترة الأمر قبل الاستلام أو الإنتاج");
+	mergeOrderShifts(inv.state, o, now);
+	let s = o.data.shifts.find((s) => s.id === clock.id);
+	if (!s) {
+		s = {
+			...clock,
+			orderId: o.id,
+			openedAt: now,
+			openedBy: u.email,
+			closedAt: null,
+			notes: ""
+		};
+		o.data.shifts.push(s);
+	}
+	if (saveTo === "inventory") {
+		inv.state.operationShifts ||= [];
+		if (!inv.state.operationShifts.some((r) => r.orderId === o.id && r.id === s.id)) inv.state.operationShifts.push({ ...s });
+	}
+	o.data.executionStart ||= now;
+	return s;
+}
+function tagNewMovements(state, now) {
+	const tag = shiftMetadata(now);
+	const visit = (value) => {
+		if (!value || typeof value !== "object") return;
+		if (!Array.isArray(value) && value.at === now && value.by && !value.automaticShift) Object.assign(value, tag);
+		for (const v of Object.values(value)) if (v && typeof v === "object") visit(v);
+	};
+	visit(state);
+}
+//#endregion
+//#region lib/bulk-receipt-policy.ts
+function bulkReceiptPolicy(state, order, confirmation) {
+	const c = confirmation, bulk = order.data.type === "Bulk" && c.kind === "main", lotId = "P-" + order.id + "-" + c.id;
+	const received = (state.warehouseReceipts || []).some((r) => r.lotId === lotId);
+	const moved = (state.issues || []).some((r) => r.lotId === lotId) || (state.transfers || []).some((r) => r.sourceLotId === lotId && !r.cancelledAt);
+	const directBulk = bulk && c.directBulk === true && !received && moved;
+	const restored = bulk && c.directBulk === true && !received && !moved;
+	return {
+		directBulk,
+		requiresWarehouseReceipt: !directBulk && (c.requiresWarehouseReceipt === true || restored),
+		warehouse: directBulk ? "PROD" : restored ? "SEMI" : c.warehouse || order.data.warehouse || (order.data.type === "Filling" ? "FG" : "SEMI")
+	};
+}
+//#endregion
+//#region lib/fruit-receiving.ts
+function fruitReceiptLocation(state, id) {
+	const lotId = "T-" + id;
+	if (state.fruitLocations?.[lotId]) return state.fruitLocations[lotId];
+	const receipt = (state.warehouseReceipts || []).find((r) => r.lotId === lotId);
+	if (receipt) return receipt.warehouse;
+	const previous = (state.issues || []).find((i) => i.lotId === lotId) || (state.preparations || []).find((p) => p.lotId === lotId);
+	if (previous) return previous.warehouse || "RAW";
+	const transfer = (state.transfers || []).find((t) => t.sourceLotId === lotId);
+	if (transfer) return transfer.fromWarehouse;
+	if ((state.reservations || []).some((r) => r.lotId === lotId) || (state.adjustments || []).some((a) => a.lotId === lotId)) return "RAW";
+	return "PROD";
+}
+//#endregion
+//#region lib/equipment.ts
+var technicalStates = {
+	ready: "جاهزة",
+	running: "تعمل",
+	down: "متوقفة",
+	maintenance: "تحت الصيانة"
+};
+var equipmentDecisions = {
+	A: "معتمدة للتشغيل",
+	H: "بانتظار فحص الجودة",
+	R: "موقوفة بواسطة الجودة",
+	none: "لم يسجل فحص للمعدة"
+};
+function equipmentRows(inv, orders = inv.orders || []) {
+	const c = inv.state.control || {}, machines = c.machines || [], checks = c.equipmentChecks || [], reviews = c.equipmentReviews || [];
+	return machines.map((m) => {
+		const lineId = m.kind === "line" ? m.id : m.lineId, line = machines.find((x) => x.id === lineId), incidents = (c.incidents || []).filter((x) => x.machineId === m.id), active = incidents.filter((x) => !x.closedAt), check = [...checks].reverse().find((x) => x.machineId === m.id), review = [...reviews].reverse().find((x) => x.machineId === m.id), cip = [...c.cip || []].reverse().find((x) => x.lineId === lineId), running = orders.filter((o) => o.status === "open" && o.data.lineId === lineId && o.data.shifts?.some((s) => !s.closedAt));
+		return {
+			...m,
+			lineId,
+			lineName: line?.name || "",
+			technical: m.status || "ready",
+			quality: m.qualityHold ? m.qualityStatus || "H" : review?.decision || "none",
+			hold: Boolean(m.qualityHold),
+			active,
+			check,
+			review,
+			cip,
+			running,
+			lastRepair: [...incidents].reverse().find((x) => x.closedAt)
+		};
+	});
+}
+function lineBlockers(inv, lineId) {
+	const rows = equipmentRows(inv), line = rows.find((m) => m.id === lineId && m.kind === "line");
+	if (!line) return ["حدد خط الإنتاج"];
+	const messages = [];
+	for (const m of rows.filter((m) => m.id === lineId || m.lineId === lineId)) {
+		if (!["ready", "running"].includes(m.technical) || m.active.length) messages.push(m.name + " · " + (technicalStates[m.technical] || "متوقفة"));
+		if (m.hold) messages.push(m.name + " · " + equipmentDecisions[m.quality]);
+	}
+	if (line.cip && line.cip.decision !== "A") messages.push(line.name + " · " + (line.cip.decision === "R" ? "CIP مرفوض" : "CIP بانتظار الجودة"));
+	return [...new Set(messages)];
+}
+//#endregion
+//#region lib/operations-state.ts
+function controls(d) {
+	d.control ||= {};
+	for (const key of [
+		"releases",
+		"requests",
+		"machines",
+		"incidents",
+		"cip",
+		"costCentres",
+		"trace",
+		"closedDays",
+		"audit",
+		"userScopes",
+		"equipmentChecks",
+		"equipmentReviews"
+	]) d.control[key] ||= [];
+	return d.control;
+}
+var isReleased = (inv, o) => o.data.cycleVersion < 4 || !o.data.cycleVersion || controls(inv.state).releases.some((r) => r.orderId === o.id && r.decision === "A");
+function assertReleased(inv, o) {
+	if (!isReleased(inv, o)) throw Error("اعتمد إطلاق الأمر من شاشة الاعتمادات قبل التشغيل");
+}
+var dateInCairo = (v) => new Intl.DateTimeFormat("en-CA", {
+	timeZone: "Africa/Cairo",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit"
+}).format(new Date(v));
+var closedDay = (inv, day) => controls(inv.state).closedDays.some((d) => d.day === day && !d.reopenedAt);
+function assertDayOpen(inv, day) {
+	if (closedDay(inv, day)) throw Error("يوم التشغيل مغلق؛ اطلب إعادة فتحه من مدير المصنع");
+}
+function expired(l, day) {
+	return Boolean(l.expiryDate && l.expiryDate < day);
+}
+function assertUsable(l, day) {
+	if (expired(l, day)) throw Error("انتهت صلاحية الباتش ولا يسمح بصرفه أو تحويله");
+}
+function assertLineReady(inv, o) {
+	if (o.data.cycleVersion < 4 && !o.data.lineId) return;
+	const reasons = lineBlockers(inv, o.data.lineId);
+	if (reasons.length) throw Error("خط الإنتاج غير جاهز: " + reasons.join(" / "));
+}
+function canControl(role, kind) {
+	if (role === "admin") return true;
+	return ({
+		plan: ["planner", "production"],
+		approve: ["plant_manager"],
+		adjust: [
+			"warehouse",
+			"store_main",
+			"store_production",
+			"store_finished",
+			"production"
+		],
+		maintain: ["maintenance", "plant_manager"],
+		equipment: [
+			"production",
+			"maintenance",
+			"plant_manager"
+		],
+		reportEquipment: [
+			"production",
+			"quality",
+			"maintenance",
+			"plant_manager"
+		],
+		cip: ["production", "maintenance"],
+		quality: ["quality"],
+		trace: ["production"],
+		day: ["plant_manager"]
+	}[kind] || []).includes(role);
+}
+function assertScope(inv, u, scope) {
+	if (actualRole(u) === "admin") return;
+	const r = controls(inv.state).userScopes.find((r) => r.email === u.email.toLowerCase());
+	if (!r) return;
+	if (scope.lineId && r.lines?.length && !r.lines.includes(scope.lineId) || scope.warehouse && r.warehouses?.length && !r.warehouses.includes(scope.warehouse)) throw Error("الخط أو المخزن خارج نطاق المستخدم");
+}
+//#endregion
+//#region lib/quality-approval.ts
+function validateQualityApproval(b) {
+	const terminal = ["A", "R"].includes(b.decision);
+	const name = String(b.inspectorName || "").trim();
+	const report = String(b.inspectionReport || "").trim();
+	if (name.length > 160 || report.length > 4e3) throw Error("نص نتيجة الفحص أو اسم القائم بالفحص طويل");
+	if (terminal) {
+		if (!name) throw Error("أدخل اسم القائم بالفحص");
+		if (!report) throw Error("أدخل نتيجة الفحص الكاملة");
+		if (!["PASS", "FAIL"].includes(b.conformity)) throw Error("حدد نتيجة المطابقة قبل اعتماد الجودة");
+		if (b.confirmQuality !== true) throw Error("أكد اكتمال نتائج الفحص وقرار الجودة");
+	}
+	return {
+		qualitySchemaVersion: 5,
+		inspectorName: name,
+		inspectionReport: report,
+		qualityConfirmed: terminal && b.confirmQuality === true
+	};
+}
+function receivingReady(data) {
+	const q = data.receivingQuality;
+	return Boolean(q && q.decision === "A" && q.allowProceed === true && q.reviewerName && q.confirmed === true);
+}
+//#endregion
+//#region lib/material-inspection.ts
+var inspectionFields = [
+	["appearance", "المظهر"],
+	["containerIntegrity", "سلامة العبوة"],
+	["length", "الطول"],
+	["width", "العرض"],
+	["height", "الارتفاع"],
+	["thickness", "السمك"],
+	["diameter", "القطر"],
+	["leakage", "الثقوب / التسريب"],
+	["unitWeight", "وزن الوحدة"],
+	["physicalAnalyst", "محلل الفحص الطبيعي"],
+	["concentration", "التركيز"],
+	["ph", "pH"],
+	["purity", "النقاوة"],
+	["solubility", "الذوبان"],
+	["impurities", "الشوائب"],
+	["specificGravity", "الكثافة النوعية"],
+	["chemicalAnalyst", "محلل الفحص الكيميائي"],
+	["mouldYeast", "الفطر والخمائر"],
+	["coliform", "Coliform"],
+	["tpc", "TPC"],
+	["microAnalyst", "محلل الفحص الميكروبي"],
+	["coa", "COA"],
+	["coc", "COC"],
+	["workability", "قابلية التشغيل"],
+	["reviewedBy", "المراجع"]
+];
+var incomingDataFields = [
+	["supplier", "المورد"],
+	["carNumber", "رقم السيارة"],
+	["lotNo", "رقم اللوت"],
+	["productionDate", "تاريخ الإنتاج"],
+	["expiryDate", "تاريخ الصلاحية"]
+];
+var materialSpecifications = {
+	drums: {
+		name: "براميل",
+		height: "950 ± 5 mm",
+		thickness: "0.8 mm",
+		diameter: "527 mm Lower / 570 mm Upper",
+		unitWeight: "12 ± 1 Kg with cover and closing ring",
+		workability: "Accepted"
+	},
+	poly: {
+		name: "أكياس بولي إيثيلين",
+		length: "200 cm",
+		width: "97 cm",
+		thickness: "50 µm",
+		unitWeight: "215.3 g",
+		leakage: "ND",
+		workability: "Accepted"
+	},
+	aseptic: {
+		name: "أكياس أسيبتك",
+		length: "156.5 cm ±5 mm",
+		width: "89 cm ±5 mm",
+		thickness: "340 µm ±7%",
+		unitWeight: "100 g ±7%",
+		leakage: "ND",
+		workability: "Accepted"
+	},
+	pallets: {
+		name: "بالتات",
+		length: "110 cm",
+		width: "110 cm",
+		height: "14 cm",
+		thickness: "not less than 1.8 mm/ board",
+		leakage: "ND",
+		workability: "Accepted"
+	},
+	stretch: {
+		name: "استرتش",
+		leakage: "ND",
+		workability: "Accepted"
+	},
+	caustic: {
+		name: "صودا كاوية سائلة",
+		concentration: "48-50 %",
+		ph: "14 (as supplied)",
+		solubility: "Miscible with water",
+		specificGravity: "1.48 - 1.52"
+	},
+	citric: {
+		name: "حمض الستريك اللامائي",
+		concentration: "0.995",
+		ph: "2 + 0.5",
+		solubility: "Readily soluble in water",
+		tpc: "Not detected",
+		mouldYeast: "Not detected",
+		coliform: "Not detected"
+	},
+	nitric: {
+		name: "حمض النيتريك",
+		ph: "<1",
+		solubility: "Miscible",
+		specificGravity: "1.48 - 1.52"
+	},
+	ascorbic: {
+		name: "حمض الأسكوربيك",
+		concentration: "95-100 %",
+		ph: "2.1-2.6",
+		tpc: "1000 Cfu/g Max",
+		mouldYeast: "100 Cfu/g Max",
+		coliform: "Not detected"
+	}
+};
+function materialProfile(m) {
+	if (m?.qcProfile) return m.qcProfile;
+	return {
+		"200000": "drums",
+		"200010": "drums",
+		"200003": "pallets",
+		"200005": "poly",
+		"300010": "ascorbic"
+	}[m?.code] || "";
+}
+function requiredInspectionFields(profile) {
+	const spec = materialSpecifications[profile] || {};
+	return inspectionFields.filter(([key]) => key in spec);
+}
+function validateMaterialInspection(b) {
+	const results = {};
+	for (const [key] of inspectionFields) {
+		const value = b["test_" + key];
+		if (value != null && String(value).length > 160) throw Error("نتيجة الفحص طويلة");
+		results[key] = String(value || "").trim();
+	}
+	if (b.decision === "A") {
+		for (const [key, label] of requiredInspectionFields(b.qcProfile)) if (!results[key]) throw Error("استكمل نتيجة الفحص: " + label);
+	}
+	return {
+		...validateQualityApproval(b),
+		results,
+		specification: materialSpecifications[b.qcProfile] || null,
+		profile: b.qcProfile || "",
+		notes: String(b.notes || "").slice(0, 160)
+	};
+}
+//#endregion
 //#region lib/label-batches.ts
 function nextOutputBatch(inv, order) {
 	const confirmations = order.data.confirmations || [];
@@ -12660,7 +12875,7 @@ function labelBatchChoices(inv, code, orderId) {
 }
 //#endregion
 //#region lib/production-cycle.ts
-var round$3 = (n) => Math.round(n * 1e3) / 1e3;
+var round$2 = (n) => Math.round(n * 1e3) / 1e3;
 var text$1 = (v) => {
 	if (typeof v !== "string" || !v.trim() || v.length > 160) throw Error("أدخل المرجع أو الملاحظات بشكل صحيح");
 	return v.trim();
@@ -12736,8 +12951,8 @@ function transferLots(d, lots) {
 }
 function transferAmounts(d, id) {
 	return {
-		out: d.transfers.filter((t) => t.sourceLotId === id && t.receivedAt).reduce((n, t) => round$3(n + t.quantity), 0),
-		pending: d.transfers.filter((t) => t.sourceLotId === id && !t.receivedAt && !t.cancelledAt).reduce((n, t) => round$3(n + t.quantity), 0)
+		out: d.transfers.filter((t) => t.sourceLotId === id && t.receivedAt).reduce((n, t) => round$2(n + t.quantity), 0),
+		pending: d.transfers.filter((t) => t.sourceLotId === id && !t.receivedAt && !t.cancelledAt).reduce((n, t) => round$2(n + t.quantity), 0)
 	};
 }
 function packedChoices(inv, bulkCode) {
@@ -12777,8 +12992,8 @@ function newInventoryAction(inv, u, b, now, id) {
 		for (const r of own) {
 			const n = Math.min(left, r.remaining);
 			if (n > 0) {
-				r.remaining = round$3(r.remaining - n);
-				left = round$3(left - n);
+				r.remaining = round$2(r.remaining - n);
+				left = round$2(left - n);
 				allocations.push({
 					orderId: r.orderId,
 					code: l.code,
@@ -12815,7 +13030,7 @@ function newInventoryAction(inv, u, b, now, id) {
 		if (op === "inventory_transfer_cancel") {
 			for (const a of t.allocations || []) {
 				const r = d.reservations.find((r) => r.id === a.reservationId);
-				if (r) r.remaining = round$3(r.remaining + a.quantity);
+				if (r) r.remaining = round$2(r.remaining + a.quantity);
 			}
 			t.cancelledAt = now;
 			t.cancelledBy = u.email;
@@ -12918,91 +13133,6 @@ function newInventoryAction(inv, u, b, now, id) {
 		return "حجز أرقام ملصقات مستقلة";
 	}
 	return null;
-}
-//#endregion
-//#region lib/cycle-state.ts
-var round$2 = (v) => Math.round(v * 1e3) / 1e3;
-function normalizeCycle(d) {
-	for (const key of [
-		"warehouseReceipts",
-		"consumptions",
-		"packs",
-		"customers",
-		"deliveries",
-		"containerReturns",
-		"settlements",
-		"returnRequests",
-		"supplyRequests",
-		"incomingInspections"
-	]) d[key] ||= [];
-	return d;
-}
-function wipRows(inv, orderId) {
-	const d = normalizeCycle(inv.state), waste = /* @__PURE__ */ new Map();
-	for (const o of inv.orders || []) for (const w of o.data.waste || []) {
-		const key = o.id + "|" + w.code;
-		waste.set(key, (waste.get(key) || 0) + w.quantity);
-	}
-	return d.issues.filter((i) => i.acceptedAt && (!orderId || i.orderId === orderId)).map((i) => {
-		const returned = d.returns.filter((r) => r.issueId === i.id).reduce((s, r) => s + r.quantity, 0);
-		const used = d.consumptions.filter((c) => c.issueId === i.id && !c.reversedAt).reduce((s, c) => s + c.quantity, 0);
-		const packed = d.packs.filter((p) => p.issueId === i.id && !p.reversedAt).reduce((s, p) => s + p.quantity, 0);
-		const key = i.orderId + "|" + i.code, loss = Math.min(Math.max(0, i.quantity - returned - used - packed), waste.get(key) || 0);
-		waste.set(key, (waste.get(key) || 0) - loss);
-		const pendingReturn = d.returnRequests.filter((r) => r.issueId === i.id && !r.acceptedAt && !r.cancelledAt).reduce((s, r) => s + r.quantity, 0);
-		const remaining = round$2(i.quantity - returned - used - packed - loss);
-		return {
-			...i,
-			category: i.category || inv.materials?.find((m) => m.code === i.code)?.category,
-			returned,
-			used: round$2(used + packed),
-			waste: round$2(loss),
-			remaining,
-			pendingReturn,
-			free: round$2(remaining - pendingReturn)
-		};
-	});
-}
-function custodyRows(inv) {
-	const d = normalizeCycle(inv.state);
-	return d.deliveries.flatMap((doc) => doc.packages.filter((p) => p.returnable).map((p) => {
-		const returned = d.containerReturns.filter((r) => r.deliveryId === doc.id && r.packId === p.packId).reduce((s, r) => s + r.quantity, 0);
-		const settled = d.settlements.filter((r) => r.deliveryId === doc.id && r.packId === p.packId).reduce((s, r) => s + r.quantity, 0);
-		return {
-			deliveryId: doc.id,
-			number: doc.number,
-			customerId: doc.customerId,
-			customer: doc.customer,
-			packId: p.packId,
-			code: p.code,
-			name: p.name,
-			unit: p.unit,
-			outgoing: p.quantity,
-			returned,
-			settled,
-			remaining: round$2(p.quantity - returned - settled),
-			due: doc.due,
-			at: doc.at
-		};
-	}));
-}
-function cycleLots(state, lots) {
-	const d = normalizeCycle(state);
-	for (const l of lots) {
-		const receipt = d.warehouseReceipts.find((r) => r.lotId === l.id);
-		l.expectedQuantity = l.quantity;
-		l.warehousePending = Boolean(l.requiresWarehouseReceipt && !receipt);
-		if (l.warehousePending) l.quantity = 0;
-		if (receipt) {
-			l.receiptNumber = receipt.number;
-			l.at = receipt.at;
-			l.by = receipt.by;
-			l.warehouse = receipt.warehouse;
-		}
-		const inspection = d.incomingInspections.find((q) => q.lotId === l.id);
-		if (l.requiresQuality) l.quality = inspection?.decision || "H";
-		l.delivered = round$2(d.deliveries.filter((x) => x.lotId === l.id).reduce((s, x) => s + x.quantity, 0));
-	}
 }
 //#endregion
 //#region lib/order-lifecycle.ts
@@ -13268,78 +13398,6 @@ async function orderLifecycle(db, u, b) {
 	return {
 		ok: true,
 		orderId: o.id
-	};
-}
-//#endregion
-//#region lib/packing-plan.ts
-function packingPlan(code, target, materials, policy = "partial", dataset = masterData) {
-	const plan = bomPlan(code, target, materials, dataset);
-	if (!plan) return null;
-	const recipe = dataset.boms.find((b) => b.code === code);
-	const drum = plan.inputs.find((r) => ["200000", "200010"].includes(r.code));
-	const legacyCount = dataset.revision === masterData.revision && drum ? recipe.lines.filter((l) => l.code === drum.code && l.quantity > 0).reduce((n, l) => n + l.quantity, 0) : 0;
-	const nominal = recipe.nominalWeight || (legacyCount ? recipe.base / legacyCount : 0);
-	if (!nominal) return plan;
-	if (!["full", "partial"].includes(policy)) throw Error("اختر سياسة العبوات");
-	const count = Math.ceil(target / nominal - 1e-9), whole = Math.floor(target / nominal + 1e-9), partial = Math.round((target - whole * nominal) * 1e3) / 1e3;
-	if (policy === "full" && partial > 0) throw Error("العبوات الكاملة تتطلب كمية من مضاعفات الوزن الاسمي");
-	const rounded = bomPlan(code, count * nominal, materials, dataset);
-	for (const r of plan.inputs) {
-		r.theoreticalQuantity = r.quantity;
-		if (materials.find((m) => m.code === r.code)?.category === "packaging") {
-			const n = rounded.inputs.find((x) => x.code === r.code).quantity;
-			r.quantity = r.unit === "PC" ? Math.ceil(n - 1e-9) : Math.round(n * 1e3) / 1e3;
-			r.bomQuantity = r.quantity;
-		}
-	}
-	return {
-		...plan,
-		packing: {
-			policy,
-			nominalWeight: nominal,
-			count,
-			whole,
-			partial
-		}
-	};
-}
-//#endregion
-//#region lib/auto-filling-plan.ts
-function automaticFillingCandidates(materials, bulkCode) {
-	return materials.filter((m) => m.category === "finished" && !masterData.conflicts.some((x) => x.code === m.code) && !masterData.retired.some((x) => x.code === m.code)).filter((m) => {
-		const recipe = masterData.boms.find((r) => r.code === m.code);
-		if (!recipe || recipe.unit !== m.unit) return false;
-		const semi = recipe.lines.filter((l) => l.quantity > 0 && !l.coproduct && materials.find((m) => m.code === l.code)?.category === "semi");
-		return semi.length > 0 && semi.every((l) => l.code === bulkCode) && semi.some((l) => l.code === bulkCode);
-	});
-}
-function automaticFillingPlan(materials, bulkCode, sourceQuantity, finishedCode, policy = "partial") {
-	const finished = automaticFillingCandidates(materials, bulkCode).find((m) => m.code === finishedCode), source = materials.find((m) => m.code === bulkCode), recipe = masterData.boms.find((r) => r.code === finishedCode);
-	if (!finished || !source || !recipe) throw Error("اختر منتجًا معبأ له مخطط صرف مرتبط بكود البلك");
-	if (!["partial", "full"].includes(policy) || !Number.isFinite(sourceQuantity) || sourceQuantity <= 0) throw Error("راجع كمية وسياسة التعبئة التلقائية");
-	const amount = recipe.lines.filter((l) => l.code === bulkCode && l.quantity > 0 && !l.coproduct).reduce((n, l) => {
-		if (l.unit === source.unit) return n + l.quantity;
-		if (l.unit === "G" && source.unit === "KG") return n + l.quantity / 1e3;
-		throw Error("وحدة البلك لا تطابق مخطط التعبئة");
-	}, 0);
-	const rawTarget = sourceQuantity * recipe.base / amount;
-	let target = finished.unit === "PC" ? Math.floor(rawTarget + 1e-8) : Math.floor(rawTarget * 1e3 + 1e-7) / 1e3;
-	if (policy === "full") {
-		const partial = packingPlan(finishedCode, target, materials, "partial");
-		if (partial?.packing) {
-			target = Math.floor(target / partial.packing.nominalWeight + 1e-9) * partial.packing.nominalWeight;
-			target = Math.round(target * 1e3) / 1e3;
-			if (target <= 0) throw Error("كمية البلك لا تكفي لعبوة كاملة؛ اختر السماح بعبوة جزئية");
-		}
-	}
-	const plan = packingPlan(finishedCode, target, materials, policy);
-	if (!plan || plan.inputs.some((r) => r.quantity <= 0)) throw Error("مخطط صرف التعبئة غير متاح");
-	if (plan.inputs.some((r) => masterData.conflicts.some((m) => m.code === r.code) || masterData.retired.some((m) => m.code === r.code) || materials.find((m) => m.code === r.code)?.phantom)) throw Error("مخطط التعبئة يحتوي صنفًا معلقًا أو افتراضيًا؛ راجع البيانات الأساسية");
-	return {
-		finished,
-		target,
-		plan,
-		bulkRequired: plan.inputs.find((r) => r.code === bulkCode).quantity
 	};
 }
 //#endregion
@@ -14082,20 +14140,17 @@ async function productionOperation(db, u, b) {
 		action = "جودة " + c.id + " — " + b.decision;
 	}
 	if (op === "production_close") {
-		if (d.cycleVersion >= 4 && d.shifts.some((s) => !(d.handovers || []).some((h) => h.shiftId === s.id && !h.supersededAt))) throw Error("سجل تسليم كل شيفت قبل إغلاق الأمر");
 		if ((inv.state.automaticFillingJobs || []).some((j) => j.parentOrderId === order.id && j.planned && j.status === "waiting_quality")) throw Error("ألغِ مسودة التعبئة المبكرة غير المستخدمة قبل إغلاق البلك");
 		if (d.cycleVersion >= 4) {
 			const totals = balanceTotals(), bal = d.processBalance;
 			if (d.confirmations.some((c) => c.unit === "KG") && (!bal || bal.input !== totals.input || bal.main !== totals.main || bal.byproducts !== totals.byproducts || bal.difference !== 0 && !bal.approvedAt)) throw Error("راجع موازنة التصنيع واعتمد فرقها قبل الإغلاق");
 			if (!["admin", "plant_manager"].includes(actualRole(u))) throw Error("الإغلاق النهائي من صلاحية مدير المصنع");
-			if ((d.handovers || []).some((h) => !h.acceptedAt && !h.supersededAt)) throw Error("استكمل استلام تسليمات الشفتات");
 			for (const used of inv.state.consumptions.filter((c) => c.orderId === raw.id && !c.reversedAt)) if (controls(inv.state).trace.filter((t) => t.consumptionId === used.id).reduce((n, t) => n + t.quantity, 0) < used.quantity) throw Error("وزّع الاستهلاك على باتشات الناتج قبل الإغلاق");
 		}
 		if (d.cycleVersion >= 2 && wipRows(inv, raw.id).some((r) => r.remaining > 0)) throw Error("سوِّ المواد المتبقية لدى الإنتاج بالاستهلاك أو المرتجع");
 		if (inv.lots.some((l) => l.orderId === raw.id && l.warehousePending && l.quality !== "R")) throw Error("استكمل استلام الناتج بالمخزن");
 		if ((inv.state.preparations || []).some((p) => p.orderId === raw.id && p.quantity > p.received + p.cancelled)) throw Error("استلم أو ألغِ التجهيزات المعلقة");
 		if (!d.confirmations.length) throw Error("لا يوجد إنتاج مسجل");
-		if (d.shifts.some((s) => !s.closedAt && !s.automatic)) throw Error("أغلق الشفتات");
 		for (const s of d.shifts) if (s.automatic && !s.closedAt) {
 			s.closedAt = now;
 			s.closedBy = u.email;
@@ -15436,9 +15491,12 @@ function prepareAutomaticFilling(inv, parent, c, b, u, now) {
 	if (jobs(inv.state).some((j) => j.key === key && !j.planned)) throw Error("يوجد أمر تعبئة تلقائي لهذا الناتج بالفعل");
 	const code = String(b.fillingCode || "").trim(), policy = b.fillingPolicy || "partial";
 	if (!["partial", "full"].includes(policy)) throw Error("اختر سياسة العبوات");
+	const targetOrderId = b.fillingTargetOrderId ? Number(b.fillingTargetOrderId) : null;
+	if (targetOrderId && (!Number.isSafeInteger(targetOrderId) || !fillingTargetCandidates(inv, parent, code).some((o) => o.id === targetOrderId))) throw Error("اختر أمر تعبئة مفتوحًا متوافقًا مع المنتج المخطط");
 	const configured = code ? automaticFillingPlan(inv.materials, parent.data.code, c.quantity, code, policy) : null;
 	const job = {
 		key,
+		targetOrderId,
 		parentOrderId: parent.id,
 		confirmationId: c.id,
 		sourceLotId: "P-" + parent.id + "-" + c.id,
@@ -15588,11 +15646,11 @@ async function commitAutomaticOutput(db, inv, parent, draft, result, now, reques
 		automaticFillingKey: key
 	};
 }
-async function saveJob(db, inv, child, parent, now) {
+async function saveJob(db, inv, child, parent, now, target) {
 	if (!db.batch) throw Error("التعبئة التلقائية تحتاج تحديث خادم البرنامج");
 	const mutation = crypto.randomUUID();
 	child.data.lastAutomaticFillingMutation = mutation;
-	const sql = "UPDATE production_orders SET data=?,status=?,version=version+1 WHERE id=? AND demo=? AND version=? AND status='open' AND COALESCE((SELECT version FROM inventory WHERE id=?),0)=? AND EXISTS (SELECT 1 FROM production_orders WHERE id=? AND demo=? AND version=?)";
+	let sql = "UPDATE production_orders SET data=?,status=?,version=version+1 WHERE id=? AND demo=? AND version=? AND status='open' AND COALESCE((SELECT version FROM inventory WHERE id=?),0)=? AND EXISTS (SELECT 1 FROM production_orders WHERE id=? AND demo=? AND version=?)";
 	const args = [
 		JSON.stringify(child.data),
 		child.status,
@@ -15605,6 +15663,10 @@ async function saveJob(db, inv, child, parent, now) {
 		child.demo,
 		parent.version
 	];
+	if (target) {
+		sql += " AND EXISTS (SELECT 1 FROM production_orders WHERE id=? AND demo=? AND version=? AND status='open')";
+		args.push(target.id, child.demo, target.version);
+	}
 	const guard = "EXISTS (SELECT 1 FROM production_orders WHERE id=? AND demo=? AND version=? AND json_extract(data,'$.lastAutomaticFillingMutation')=?)", g = [
 		child.id,
 		child.demo,
@@ -15612,19 +15674,41 @@ async function saveJob(db, inv, child, parent, now) {
 		mutation
 	];
 	const update = "UPDATE inventory SET data=?,version=version+1 WHERE id=? AND version=? AND " + guard;
-	const saved = await db.batch([{
+	const statements = [{
 		sql,
 		args
-	}, {
-		sql: update,
+	}];
+	if (target) {
+		target.data.lastAutomaticFillingMutation = mutation;
+		statements.push({
+			sql: "UPDATE production_orders SET data=?,version=version+1 WHERE id=? AND demo=? AND version=? AND status='open' AND " + guard,
+			args: [
+				JSON.stringify(target.data),
+				target.id,
+				child.demo,
+				target.version,
+				...g
+			]
+		});
+	}
+	const targetGuard = target ? " AND EXISTS (SELECT 1 FROM production_orders WHERE id=? AND demo=? AND version=? AND json_extract(data,'$.lastAutomaticFillingMutation')=?)" : "";
+	statements.push({
+		sql: update + targetGuard,
 		args: [
 			JSON.stringify(inv.state),
 			child.demo,
 			inv.version,
-			...g
+			...g,
+			...target ? [
+				target.id,
+				child.demo,
+				target.version + 1,
+				mutation
+			] : []
 		]
-	}]);
-	return saved.length === 2 && saved.every((r) => r.changes === 1);
+	});
+	const saved = await db.batch(statements);
+	return saved.length === statements.length && saved.every((r) => r.changes === 1);
 }
 function clearEarlyPacking(state, key, now, by) {
 	for (const r of state.reservations) if (r.earlyPackingKey === key) r.remaining = 0;
@@ -15642,7 +15726,7 @@ function setJob(job, status, detail = "", shortages = []) {
 	});
 }
 function planAllocations(inv, child, source) {
-	const lines = [], shortages = [], own = (lotId) => inv.state.reservations.filter((r) => r.orderId === child.id && r.lotId === lotId && r.remaining > 0).reduce((n, r) => n + r.remaining, 0);
+	const lines = [], shortages = [], own = (lotId) => inv.state.reservations.filter((r) => (r.orderId === child.id || r.earlyPackingKey === child.data.automaticFilling.key) && r.lotId === lotId && r.remaining > 0).reduce((n, r) => n + r.remaining, 0);
 	const all = inv.lots.filter((l) => l.quality === "A" && !l.warehousePending && !l.expired), available = new Map(all.map((l) => [l.id, round$1(l.available + own(l.id) + inv.state.transfers.filter((t) => t.earlyPackingKey === child.data.automaticFilling.key && t.sourceLotId === l.id && !t.receivedAt && !t.cancelledAt).reduce((n, t) => n + t.quantity, 0))]));
 	for (const need of child.data.requirements) {
 		let left = need.quantity;
@@ -15692,7 +15776,7 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 			job,
 			data: child.data
 		}), state = inv.state;
-		let execute = false, mutationStarted = false;
+		let execute = false, mutationStarted = false, mergedTarget = null;
 		if (source.quality === "R") {
 			clearEarlyPacking(state, key, now, trigger.email);
 			setJob(job, "rejected");
@@ -15740,7 +15824,28 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 					});
 					if (!isReleased(inv, parent)) throw Error("أمر البلك المصدر غير معتمد للتنفيذ");
 					if ((child.data.requirementChanges || []).length || child.data.requirements.some((r) => r.source !== "BOM")) throw Error("توجد تعديلات على مخطط الصرف تحتاج مراجعة");
-					const allocation = planAllocations(inv, child, source);
+					const target = job.targetOrderId ? inv.orders.find((o) => o.id === job.targetOrderId) : null;
+					if (job.targetOrderId && !target) throw Error("أمر التعبئة المختار غير متاح");
+					const extra = target ? additionalFillingPlan(inv, parent, target, source, job) : null;
+					const destination = target || child;
+					if (target) {
+						assertScope(inv, {
+							email: job.by,
+							role: job.authorizationRole
+						}, { lineId: target.data.lineId });
+						assertLineReady(inv, target);
+						if (!isReleased(inv, target)) throw Error("أمر التعبئة المختار غير معتمد للتنفيذ");
+						const day = operatingShift(now).day;
+						if (day < target.data.from || day > target.data.to) throw Error("اعتمد تعديل فترة أمر التعبئة المختار أولًا");
+					}
+					const allocation = planAllocations(inv, {
+						...destination,
+						data: {
+							...destination.data,
+							automaticFilling: { key },
+							requirements: extra?.inputs || child.data.requirements
+						}
+					}, source);
 					if (allocation.shortages.length) setJob(job, "shortage", "", allocation.shortages);
 					else {
 						for (const { lot } of allocation.lines) assertScope(inv, {
@@ -15748,16 +15853,17 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 							role: job.authorizationRole
 						}, { warehouse: lot.warehouse });
 						const clock = operatingShift(now);
-						if (child.data.shifts.some((s) => s.id === clock.id && s.closedAt)) throw Error("الشيفت الحالي مغلق على أمر التعبئة");
 						mutationStarted = true;
-						child.data.from = clock.day;
-						child.data.to = clock.day;
-						ensureAutoShift(inv, child, {
+						if (!target) {
+							child.data.from = clock.day;
+							child.data.to = clock.day;
+						}
+						ensureAutoShift(inv, destination, {
 							email: job.by,
 							role: job.authorizationRole
 						}, now);
 						const control = controls(state);
-						if (!isReleased(inv, child)) control.releases.push({
+						if (!target && !isReleased(inv, child)) control.releases.push({
 							id: "AF-REL-" + crypto.randomUUID(),
 							orderId: child.id,
 							decision: "A",
@@ -15774,7 +15880,7 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 							let lot = line.lot;
 							assertUsable(lot, dateInCairo(now));
 							let left = line.quantity;
-							for (const r of state.reservations.filter((r) => r.orderId === child.id && r.lotId === lot.id && r.remaining > 0)) {
+							for (const r of state.reservations.filter((r) => (r.orderId === destination.id || r.earlyPackingKey === key) && r.lotId === lot.id && r.remaining > 0)) {
 								const take = Math.min(left, r.remaining);
 								r.remaining = round$1(r.remaining - take);
 								left = round$1(left - take);
@@ -15826,7 +15932,7 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 							state.issues.push({
 								id: "AFI-" + crypto.randomUUID(),
 								number: serial("GI", state.issues),
-								orderId: child.id,
+								orderId: destination.id,
 								lotId: lot.id,
 								code: lot.code,
 								name: lot.name,
@@ -15847,6 +15953,50 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 								notes: "صرف تلقائي حسب مخطط التعبئة"
 							});
 						}
+						if (target && extra) {
+							target.data.target = extra.target;
+							target.data.fillingRequirementSignature = extra.requirementSignature;
+							target.data.fillingRecipeSignature = extra.recipeSignature;
+							target.data.bom = extra.plan;
+							target.data.requirements = extra.plan.inputs;
+							target.data.fillingSources ||= [];
+							if (!target.data.fillingSources.length && target.data.sourceLotId) target.data.fillingSources.push({
+								sourceLotId: target.data.sourceLotId,
+								parentOrderId: target.data.sourceOrderId,
+								batch: target.data.sourceBatch,
+								color: target.data.sourceColor,
+								grade: target.data.sourceGrade,
+								sourceQuantity: target.data.automaticFilling?.sourceQuantity,
+								targetQuantity: target.data.target - extra.addition.target,
+								original: true
+							});
+							target.data.fillingSources.push({
+								key,
+								sourceLotId: source.id,
+								parentOrderId: parent.id,
+								batch: source.batch,
+								color: source.color,
+								grade: source.grade,
+								sourceQuantity: job.sourceQuantity,
+								targetQuantity: extra.addition.target,
+								at: now,
+								by: job.by
+							});
+							target.data.history.push({
+								at: now,
+								by: trigger.email,
+								action: "إضافة باتش بلك وصرف الاحتياج الإضافي",
+								sourceLotId: source.id,
+								automaticFillingKey: key,
+								...shiftMetadata(now)
+							});
+							child.status = "closed";
+							child.data.mergedIntoOrderId = target.id;
+							child.data.mergedAt = now;
+							child.data.closedAt = now;
+							job.executionOrderId = target.id;
+							mergedTarget = target;
+						} else job.executionOrderId = child.id;
 						clearEarlyPacking(state, key, now, trigger.email);
 						delete job.lastError;
 						setJob(job, "completed");
@@ -15885,10 +16035,10 @@ async function runAutomaticFilling(db, demo, key, trigger) {
 			status: job.status,
 			...shiftMetadata(now)
 		});
-		if (await saveJob(db, inv, child, parent, now)) return {
+		if (await saveJob(db, inv, child, parent, now, mergedTarget)) return {
 			...job,
-			orderId: child.id,
-			orderNumber: child.number
+			orderId: mergedTarget?.id || child.id,
+			orderNumber: mergedTarget?.number || child.number
 		};
 	}
 	throw Error("تعارض تحديث التعبئة التلقائية؛ أعد المحاولة");
@@ -15948,6 +16098,28 @@ async function automaticFillingOperation(db, u, b) {
 	if (!child || child.status !== "open" || !job) throw Error("أمر التعبئة التلقائي غير متاح");
 	assertScope(inv, u, { lineId: child.data.lineId });
 	if (b.inventoryVersion !== inv.version || b.version !== child.version) throw Error("تغير الأمر أو المخزون؛ حدّث البيانات");
+	if (b.action === "auto_filling_route") {
+		if (job.status === "completed" || inv.state.issues.some((i) => i.orderId === child.id) || inv.state.preparations.some((p) => p.orderId === child.id && p.quantity > p.cancelled)) throw Error("لا يمكن تغيير الربط بعد بدء الصرف");
+		const parent = inv.orders.find((o) => o.id === job.parentOrderId), source = inv.lots.find((l) => l.id === job.sourceLotId), targetId = b.targetOrderId ? Number(b.targetOrderId) : null;
+		if (targetId && (!Number.isSafeInteger(targetId) || !fillingTargetCandidates(inv, parent, job.finishedCode, source?.quality === "A" ? source : void 0, child.id, job.key).some((o) => o.id === targetId))) throw Error("اختر أمر تعبئة متوافقًا أو إنشاء أمر جديد");
+		const now = (/* @__PURE__ */ new Date()).toISOString();
+		assertDayOpen(inv, operatingShift(now).day);
+		job.targetOrderId = targetId;
+		job.routeBy = u.email;
+		job.routeAt = now;
+		child.data.history.push({
+			at: now,
+			by: u.email,
+			action: "اختيار وجهة التعبئة",
+			targetOrderId: targetId,
+			...shiftMetadata(now)
+		});
+		if (!parent || !await saveJob(db, inv, child, parent, now)) throw Error("تغير الأمر أو المخزون؛ حدّث البيانات");
+		return {
+			ok: true,
+			automaticFilling: await processAutomaticFilling(db, u, demo, { key: job.key })
+		};
+	}
 	if (b.action === "auto_filling_manual") {
 		if (job.status !== "manual_review") throw Error("التحويل اليدوي متاح للأوامر التي تتطلب مراجعة يدوية فقط");
 		assertApprover(u, job.by, demo);
@@ -16076,9 +16248,8 @@ async function completeFruitReceipt(db, u, b) {
 							const pending = state.preparations.filter((p) => p.orderId === selected.id && p.code === d.fruitCode).reduce((n, p) => n + Math.max(0, p.quantity - p.received - p.cancelled), 0);
 							const reserved = state.reservations.filter((r) => r.orderId === selected.id && r.code === d.fruitCode).reduce((n, r) => n + r.remaining, 0);
 							const remaining = round$1(Math.max(0, remainingRequirement(inv, selected, d.fruitCode) - pending - reserved));
-							const closed = selected.data.shifts.some((s) => s.id === clock.id && s.closedAt);
-							reason = closed ? "shift-closed" : "no-remaining-need";
-							if (!closed && remaining > 0) {
+							reason = "no-remaining-need";
+							if (remaining > 0) {
 								issued = round$1(Math.min(d.net, remaining));
 								if (issued > 0) {
 									order = selected;
@@ -16711,7 +16882,6 @@ async function controlOperation(db, u, b) {
 		allowed("day");
 		const value = day(b.day);
 		if (value > dateInCairo(now) || c.closedDays.some((x) => x.day === value && !x.reopenedAt)) throw Error("اليوم مستقبلي أو مغلق بالفعل");
-		if (inv.orders.some((o) => o.data.shifts.some((s) => s.day === value && !s.closedAt))) throw Error("أغلق شفتات اليوم أولًا");
 		if (inv.lots.some((l) => l.orderId && inv.orders.find((o) => o.id === l.orderId)?.data.confirmations.some((x) => x.batch === l.batch && x.day === value) && (l.quality === "H" || l.warehousePending))) throw Error("استكمل جودة واستلام ناتج اليوم");
 		c.closedDays.push({
 			...base,
